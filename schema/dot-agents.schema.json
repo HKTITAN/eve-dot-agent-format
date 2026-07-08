@@ -1,0 +1,772 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://eve.dev/schema/agents/v1.json",
+  "title": "eve .agents fleet manifest",
+  "description": "Strict schema for the plural `.agents` fleet file (YAML). A fleet declares one root agent plus named members that participate as local subagents and/or remote peers, with a shared connections map, a fleet-wide defaults block, and an explicit delegation graph. Members either inline a `.agent`-style definition or reference a `./path/to/x.agent` file or an `agent/` directory. Each member/graph edge lowers to the exact recursive LocalSubagentSourceRef structure that eve's compileSubagentGraph already flattens into subagents/subagentEdges/remoteAgents.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["apiVersion", "kind", "root", "agents"],
+  "properties": {
+    "apiVersion": {
+      "const": "eve/v1",
+      "description": "Hard version gate. Unknown major is a hard error (pre-1.0: no fallback)."
+    },
+    "kind": {
+      "const": "Fleet",
+      "description": "Discriminator selecting the fleet loader. `.agent` files use kind: Agent instead."
+    },
+    "$schema": {
+      "type": "string",
+      "format": "uri",
+      "description": "Optional pointer to this published JSON Schema, generated from the same zod the loader validates against. The loader warns if its major differs from apiVersion's major."
+    },
+    "app": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "App metadata. `name` seeds identity fallback only when the compiler cannot derive agentId from package.json or the app-root basename.",
+      "properties": {
+        "name": { "type": "string", "minLength": 1 },
+        "description": { "type": "string" }
+      }
+    },
+    "defaults": {
+      "$ref": "#/$defs/defaultsBlock"
+    },
+    "connections": {
+      "type": "object",
+      "description": "Shared connections keyed by connectionName. Attached to each LOCAL member's rendered connections/ unless the member sets inheritConnections:false; skipped for remote members. Same grammar as a member's own connections block.",
+      "propertyNames": { "$ref": "#/$defs/connectionSlug" },
+      "additionalProperties": { "$ref": "#/$defs/connection" }
+    },
+    "channels": {
+      "type": "object",
+      "description": "Fleet channels keyed by channelName. Root-scoped: attached to the root member only (channels are not permitted on subagents in eve).",
+      "propertyNames": { "$ref": "#/$defs/channelSlug" },
+      "additionalProperties": { "$ref": "#/$defs/channel" }
+    },
+    "root": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Key (in `agents`) of the entry-point member whose manifest becomes the top-level AgentSourceManifest. Exactly one. A `root` absent from `agents` is a hard error."
+    },
+    "agents": {
+      "type": "object",
+      "description": "The fleet. KEY is the agentId/subagentId (path-derived; no `name` field anywhere). MUST contain the `root` key and at least one member.",
+      "minProperties": 1,
+      "propertyNames": { "$ref": "#/$defs/memberKey" },
+      "additionalProperties": { "$ref": "#/$defs/member" }
+    },
+    "graph": {
+      "type": "object",
+      "description": "The delegation DAG. Key = parent member key; value = its outgoing edges. Omitted => default 'root may delegate to every other member as a subagent'. MUST be a DAG rooted at `root`; cycles are a hard error, members unreachable from root are a warning.",
+      "additionalProperties": {
+        "type": "array",
+        "items": { "$ref": "#/$defs/edge" }
+      }
+    }
+  },
+  "$defs": {
+    "connectionSlug": {
+      "type": "string",
+      "pattern": "^[a-z][a-z0-9-]{0,63}$",
+      "description": "CONNECTION_SLUG_PATTERN. Lowercase kebab, ASCII-letter start, <=64 chars."
+    },
+    "channelSlug": {
+      "type": "string",
+      "pattern": "^(\\.?[a-z][a-z0-9-]{0,63}|\\[[a-zA-Z][a-zA-Z0-9_]{0,63}\\])$",
+      "description": "CHANNEL_SLUG_PATTERN. Lowercase kebab with optional dot prefix, or a bracketed [param] segment."
+    },
+    "toolSlug": {
+      "type": "string",
+      "pattern": "^[a-zA-Z][a-zA-Z0-9_-]{0,63}(/[a-zA-Z][a-zA-Z0-9_-]{0,63})*$",
+      "description": "TOOL_SLUG_PATTERN applied per path segment. Subdirs allowed (e.g. billing/refund); the compiler flattens '/' to '-'."
+    },
+    "hookSlug": {
+      "type": "string",
+      "pattern": "^[a-zA-Z][a-zA-Z0-9_-]{0,63}$",
+      "description": "HOOK_SLUG_PATTERN. ASCII-letter start, no dots/brackets."
+    },
+    "skillSlug": {
+      "type": "string",
+      "pattern": "^[a-zA-Z][a-zA-Z0-9_.-]{0,63}(/[a-zA-Z][a-zA-Z0-9_.-]{0,63})*$",
+      "description": "Skill name; subdirs allowed and preserved (name strips the skills/ prefix, keeps '/')."
+    },
+    "scheduleSlug": {
+      "type": "string",
+      "pattern": "^[a-zA-Z][a-zA-Z0-9_-]{0,63}(/[a-zA-Z][a-zA-Z0-9_-]{0,63})*$",
+      "description": "Schedule name; subdirs allowed and preserved (name strips the schedules/ prefix, keeps '/')."
+    },
+    "libSlug": {
+      "type": "string",
+      "pattern": "^[a-zA-Z][a-zA-Z0-9_-]{0,63}$"
+    },
+    "memberKey": {
+      "type": "string",
+      "pattern": "^[a-zA-Z][a-zA-Z0-9_-]{0,63}$",
+      "description": "Fleet member id => rendered as agentId (root) or subagentId (edged child)."
+    },
+    "envString": {
+      "type": "string",
+      "description": "A string that may embed ${env:VAR} or ${env:VAR:-default} tokens, recorded verbatim and resolved from process.env at runtime (never expanded at discovery/compile). Loader superRefine forbids high-entropy secret-shaped literals in auth/token/header/url positions."
+    },
+    "ref": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["$ref"],
+      "description": "Universal reference primitive. Resolves a posix-relative path (optionally with #exportName) relative to the fleet file's directory. `.ts/.js/...` => ModuleSourceRef(exportName); `.md` => markdown lowering; `.json` => inlined data. Paths escaping appRoot via `..` are rejected.",
+      "properties": {
+        "$ref": {
+          "type": "string",
+          "minLength": 1,
+          "pattern": "^(?!/)(?!.*(^|/)\\.\\.(/|$)).*$",
+          "description": "POSIX-relative path with optional #exportName suffix. Must not be absolute and must not contain a `..` segment."
+        }
+      }
+    },
+    "refDir": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["$ref", "dir"],
+      "description": "Directory escape hatch: run the real directory walker rooted at the referenced path. Explicit (never inferred) to avoid silent file-vs-dir precedence data loss.",
+      "properties": {
+        "$ref": {
+          "type": "string",
+          "minLength": 1,
+          "pattern": "^(?!/)(?!.*(^|/)\\.\\.(/|$)).*$"
+        },
+        "dir": { "const": true }
+      }
+    },
+    "jsonSchemaObject": {
+      "type": "object",
+      "description": "An inline JSON Schema object (draft-agnostic), normalized via normalizeJsonSchemaDefinition. For a StandardSchema symbol authored in TS, use a $ref instead."
+    },
+    "agentConfig": {
+      "description": "Declarative subset of PublicAgentDefinition rendered into agent/agent.ts as `export default defineAgent({...})`. Only JSON-serializable fields inline; anything eve re-imports at runtime (LanguageModel objects, provider option objects authored in TS) uses a nested { $ref }. `agent.$ref` replaces the whole config module and is mutually exclusive with every other key. No `name` key anywhere (identity is path-derived).",
+      "oneOf": [
+        { "$ref": "#/$defs/ref" },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "model": {
+              "description": "Gateway model id string (e.g. anthropic/claude-opus-4.8), or a { $ref } to a LanguageModel object module.",
+              "oneOf": [
+                { "type": "string", "minLength": 1 },
+                { "$ref": "#/$defs/ref" }
+              ]
+            },
+            "reasoning": {
+              "enum": ["provider-default", "none", "minimal", "low", "medium", "high", "xhigh"]
+            },
+            "modelContextWindowTokens": { "type": "integer", "exclusiveMinimum": 0 },
+            "modelOptions": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "providerOptions": {
+                  "type": "object",
+                  "description": "Per-provider JSON option bags (keyed by provider name). Pure JSON, so inline-legal.",
+                  "additionalProperties": { "type": "object" }
+                }
+              }
+            },
+            "limits": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "maxSubagentDepth": { "type": "integer", "minimum": 0 },
+                "maxSubagents": { "type": "integer", "minimum": 0 },
+                "maxInputTokensPerSession": { "type": "integer", "exclusiveMinimum": 0 },
+                "maxOutputTokensPerSession": { "type": "integer", "exclusiveMinimum": 0 }
+              }
+            },
+            "compaction": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "thresholdPercent": { "type": "number", "minimum": 0, "maximum": 1 },
+                "modelContextWindowTokens": { "type": "integer", "exclusiveMinimum": 0 },
+                "model": {
+                  "description": "Alternate compaction model: gateway id string, or { $ref } to a LanguageModel object.",
+                  "oneOf": [
+                    { "type": "string", "minLength": 1 },
+                    { "$ref": "#/$defs/ref" }
+                  ]
+                }
+              }
+            },
+            "outputSchema": {
+              "description": "Structured task-mode return type: inline JSON Schema object, or { $ref } to a StandardSchema module.",
+              "oneOf": [
+                { "$ref": "#/$defs/jsonSchemaObject" },
+                { "$ref": "#/$defs/ref" }
+              ]
+            },
+            "experimental": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "workflow": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "properties": {
+                    "world": {
+                      "type": "string",
+                      "minLength": 1,
+                      "description": "npm package name for the Workflow world module. Compile-time literal: ${env:*} tokens are FORBIDDEN here."
+                    }
+                  }
+                }
+              }
+            },
+            "build": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "externalDependencies": {
+                  "type": "array",
+                  "items": { "type": "string", "minLength": 1 },
+                  "description": "Package names kept external. Compile-time literals: ${env:*} tokens are FORBIDDEN here."
+                }
+              }
+            },
+            "description": {
+              "type": "string",
+              "description": "Human-readable purpose. Informational for the root member; REQUIRED for any member used as a subagent."
+            }
+          }
+        }
+      ]
+    },
+    "instructionsEntry": {
+      "description": "One composed instructions source: inline markdown string, a { $ref } to a .md/.ts module, or a { $ref } dir.",
+      "oneOf": [
+        { "type": "string" },
+        { "$ref": "#/$defs/ref" }
+      ]
+    },
+    "instructions": {
+      "description": "Instructions for a fleet member. Because a fleet member has no markdown body, this is REQUIRED for inline members: a single string/ref or an ordered array composed after any body-equivalent (array order preserved).",
+      "oneOf": [
+        { "type": "string" },
+        { "$ref": "#/$defs/ref" },
+        {
+          "type": "array",
+          "minItems": 1,
+          "items": { "$ref": "#/$defs/instructionsEntry" }
+        }
+      ]
+    },
+    "tool": {
+      "description": "A tool. Tools are ALWAYS modules in eve. Either a { $ref } to a defineTool module, or one of the two sanctioned inline declarative shapes, each of which renders a module that only calls shipped eve runtime (defineBashTool / webFetch). MCP/OpenAPI-backed tools are NOT authored here; use connections.",
+      "oneOf": [
+        { "$ref": "#/$defs/ref" },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["description", "run"],
+          "description": "Inline bash tool -> defineBashTool.",
+          "properties": {
+            "description": { "type": "string", "minLength": 1 },
+            "approval": { "$ref": "#/$defs/approval" },
+            "run": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["bash"],
+              "properties": {
+                "bash": {
+                  "oneOf": [
+                    { "const": true },
+                    {
+                      "type": "object",
+                      "additionalProperties": false,
+                      "properties": { "description": { "type": "string" } }
+                    }
+                  ]
+                }
+              }
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["description", "run"],
+          "description": "Inline HTTP tool -> defineTool wrapping the shipped webFetch. {{input.*}} placeholders are substituted from validated input by the shipped wrapper. url/headers/body may contain ${env:*}.",
+          "properties": {
+            "description": { "type": "string", "minLength": 1 },
+            "inputSchema": { "$ref": "#/$defs/jsonSchemaObject" },
+            "approval": { "$ref": "#/$defs/approval" },
+            "run": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["http"],
+              "properties": {
+                "http": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": ["method", "url"],
+                  "properties": {
+                    "method": { "enum": ["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"] },
+                    "url": { "$ref": "#/$defs/envString" },
+                    "headers": {
+                      "type": "object",
+                      "additionalProperties": { "$ref": "#/$defs/envString" }
+                    },
+                    "query": {
+                      "type": "object",
+                      "additionalProperties": { "$ref": "#/$defs/envString" }
+                    },
+                    "body": {
+                      "description": "Request body: a templated string or a JSON object."
+                    },
+                    "expect": { "enum": ["json", "text", "bytes", "none"] }
+                  }
+                }
+              }
+            }
+          }
+        }
+      ]
+    },
+    "approval": {
+      "enum": ["never", "always", "once"],
+      "description": "Declarative approval policy -> never()/always()/once() from eve/tools/approval. Custom policies require a $ref module."
+    },
+    "skill": {
+      "description": "A skill (markdown-native, so inline is first-class). Inline markdown string, an assembled object, a { $ref } to a .md/.ts, or a { $ref } dir skill package.",
+      "oneOf": [
+        { "type": "string" },
+        { "$ref": "#/$defs/ref" },
+        { "$ref": "#/$defs/refDir" },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["body"],
+          "description": "Assembled skill -> synthetic skills/<k>.md (frontmatter + body). A `name` key is rejected (path-derived identity).",
+          "properties": {
+            "description": { "type": "string" },
+            "license": { "type": "string" },
+            "metadata": { "type": "object" },
+            "files": {},
+            "body": { "type": "string" }
+          }
+        }
+      ]
+    },
+    "connectionAuth": {
+      "description": "Declarative auth strategies ONLY. Secrets exclusively via ${env:*}. Interactive OAuth / defineInteractiveAuthorization / per-caller callbacks require a $ref connection module instead.",
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["app"],
+          "properties": {
+            "app": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["token"],
+              "properties": { "token": { "$ref": "#/$defs/envString" } }
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["user"],
+          "properties": {
+            "user": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["token"],
+              "properties": { "token": { "$ref": "#/$defs/envString" } }
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["vercelConnect"],
+          "properties": {
+            "vercelConnect": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["connector"],
+              "properties": { "connector": { "type": "string", "minLength": 1 } }
+            }
+          }
+        }
+      ]
+    },
+    "connection": {
+      "description": "A connection. Either a { $ref } to a full connection module, or an inline MCP / OpenAPI descriptor with declarative auth.",
+      "oneOf": [
+        { "$ref": "#/$defs/ref" },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["url", "description"],
+          "description": "Inline MCP connection -> defineMcpClientConnection.",
+          "properties": {
+            "protocol": { "const": "mcp" },
+            "url": { "$ref": "#/$defs/envString" },
+            "description": { "type": "string", "minLength": 1 },
+            "principalType": { "enum": ["app", "user"] },
+            "approval": { "$ref": "#/$defs/approval" },
+            "tools": {
+              "type": "object",
+              "additionalProperties": false,
+              "description": "Client-side tool filter (allow/block by tool name).",
+              "properties": {
+                "allow": { "type": "array", "items": { "type": "string" } },
+                "block": { "type": "array", "items": { "type": "string" } }
+              }
+            },
+            "headers": {
+              "type": "object",
+              "additionalProperties": { "$ref": "#/$defs/envString" }
+            },
+            "auth": { "$ref": "#/$defs/connectionAuth" }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["protocol", "spec", "baseUrl", "description"],
+          "description": "Inline OpenAPI connection -> defineOpenAPIConnection.",
+          "properties": {
+            "protocol": { "const": "openapi" },
+            "spec": { "$ref": "#/$defs/envString" },
+            "baseUrl": { "$ref": "#/$defs/envString" },
+            "description": { "type": "string", "minLength": 1 },
+            "principalType": { "enum": ["app", "user"] },
+            "approval": { "$ref": "#/$defs/approval" },
+            "operations": {
+              "type": "object",
+              "additionalProperties": false,
+              "description": "Operation-id filter (allow/block).",
+              "properties": {
+                "allow": { "type": "array", "items": { "type": "string" } },
+                "block": { "type": "array", "items": { "type": "string" } }
+              }
+            },
+            "headers": {
+              "type": "object",
+              "additionalProperties": { "$ref": "#/$defs/envString" }
+            },
+            "auth": { "$ref": "#/$defs/connectionAuth" }
+          }
+        }
+      ]
+    },
+    "sharedConnectionRef": {
+      "description": "A member-level connection value that may pull from the fleet `connections` block. `\"shared\"` pulls the same-named entry; { from, as } renames; otherwise a full inline connection descriptor overrides.",
+      "oneOf": [
+        { "const": "shared" },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["from"],
+          "properties": {
+            "from": { "const": "shared" },
+            "as": { "$ref": "#/$defs/connectionSlug" }
+          }
+        },
+        { "$ref": "#/$defs/connection" }
+      ]
+    },
+    "channel": {
+      "description": "A channel (executable). A { $ref } module, a disabled sentinel, or a small declarative preset -> eveChannel({...}).",
+      "oneOf": [
+        { "$ref": "#/$defs/ref" },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["disabled"],
+          "description": "Disable the framework default route -> disableRoute().",
+          "properties": { "disabled": { "const": true } }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["preset"],
+          "description": "Declarative eve channel preset. Custom auth callbacks require a $ref.",
+          "properties": {
+            "preset": { "const": "eve" },
+            "auth": {
+              "type": "array",
+              "items": { "enum": ["authjsSession", "vercelOidc", "localDev"] }
+            },
+            "cors": {},
+            "uploadPolicy": { "type": "object" }
+          }
+        }
+      ]
+    },
+    "schedule": {
+      "description": "A schedule (root-only). Inline { cron, prompt } -> markdown schedule (fire-and-forget), or a { $ref } to a defineSchedule module (may have a run handler).",
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["cron", "prompt"],
+          "properties": {
+            "cron": { "type": "string", "minLength": 1 },
+            "prompt": { "type": "string", "minLength": 1 }
+          }
+        },
+        { "$ref": "#/$defs/ref" }
+      ]
+    },
+    "sandbox": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["$ref"],
+      "description": "Sandbox override (root-only, single). $ref renders sandbox/sandbox.ts; optional workspace map renders files under sandbox/workspace/** (contents may hold ${env:*}, resolved at mount).",
+      "properties": {
+        "$ref": {
+          "type": "string",
+          "minLength": 1,
+          "pattern": "^(?!/)(?!.*(^|/)\\.\\.(/|$)).*$"
+        },
+        "workspace": {
+          "type": "object",
+          "description": "Map of workspace-relative path -> file contents.",
+          "additionalProperties": { "type": "string" }
+        }
+      }
+    },
+    "remoteAgent": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["kind", "url", "description"],
+      "description": "A remote peer/subagent -> remoteAgents node (no local slots). ${env:*}-only auth.",
+      "properties": {
+        "kind": { "const": "remote" },
+        "url": { "$ref": "#/$defs/envString" },
+        "path": { "type": "string" },
+        "description": { "type": "string", "minLength": 1 },
+        "outputSchema": { "$ref": "#/$defs/jsonSchemaObject" },
+        "auth": { "$ref": "#/$defs/connectionAuth" },
+        "headers": {
+          "type": "object",
+          "additionalProperties": { "$ref": "#/$defs/envString" }
+        }
+      }
+    },
+    "subagent": {
+      "description": "A nested subagent of a member: an inline `.agent`-shaped object (recursive; requires agent.description; MUST NOT declare channels/schedules), a { $ref } to a .agent file, a { $ref } dir, or a remote descriptor.",
+      "oneOf": [
+        { "$ref": "#/$defs/inlineSubagent" },
+        { "$ref": "#/$defs/ref" },
+        { "$ref": "#/$defs/refDir" },
+        { "$ref": "#/$defs/remoteAgent" }
+      ]
+    },
+    "inlineAgentBody": {
+      "type": "object",
+      "description": "The shared inline `.agent`-shaped capability surface (frontmatter minus apiVersion/kind/$schema, no markdown body). Reused by fleet members and nested subagents via allOf; closure is applied by the composing schema (inlineMember / inlineSubagent) using unevaluatedProperties:false, so this fragment is intentionally open.",
+      "properties": {
+        "agent": { "$ref": "#/$defs/agentConfig" },
+        "instructions": { "$ref": "#/$defs/instructions" },
+        "tools": {
+          "type": "object",
+          "propertyNames": { "$ref": "#/$defs/toolSlug" },
+          "additionalProperties": { "$ref": "#/$defs/tool" }
+        },
+        "skills": {
+          "type": "object",
+          "propertyNames": { "$ref": "#/$defs/skillSlug" },
+          "additionalProperties": { "$ref": "#/$defs/skill" }
+        },
+        "connections": {
+          "type": "object",
+          "description": "Member-local connections. Values may be inline descriptors, $ref modules, or `shared` pulls from the fleet connections block.",
+          "propertyNames": { "$ref": "#/$defs/connectionSlug" },
+          "additionalProperties": { "$ref": "#/$defs/sharedConnectionRef" }
+        },
+        "inheritConnections": {
+          "type": "boolean",
+          "description": "When false, the fleet `connections` block is NOT auto-attached to this member. Default true for local members."
+        },
+        "subagents": {
+          "type": "object",
+          "propertyNames": { "$ref": "#/$defs/memberKey" },
+          "additionalProperties": { "$ref": "#/$defs/subagent" }
+        },
+        "hooks": {
+          "type": "object",
+          "description": "Executable hooks; $ref only (no inline form).",
+          "propertyNames": { "$ref": "#/$defs/hookSlug" },
+          "additionalProperties": { "$ref": "#/$defs/ref" }
+        },
+        "lib": {
+          "type": "object",
+          "description": "Import-only helper modules; $ref only.",
+          "propertyNames": { "$ref": "#/$defs/libSlug" },
+          "additionalProperties": { "$ref": "#/$defs/ref" }
+        },
+        "sandbox": { "$ref": "#/$defs/sandbox" }
+      }
+    },
+    "inlineSubagent": {
+      "type": "object",
+      "description": "An inline `.agent`-shaped subagent. Requires agent.description; channels and schedules are forbidden (matching classifyLocalSubagentEntry).",
+      "allOf": [
+        { "$ref": "#/$defs/inlineAgentBody" },
+        {
+          "type": "object",
+          "description": "Subagents cannot declare channels or schedules (matching classifyLocalSubagentEntry); these keys are forbidden.",
+          "properties": {
+            "channels": false,
+            "schedules": false
+          }
+        },
+        {
+          "type": "object",
+          "properties": {
+            "agent": {
+              "type": "object",
+              "properties": {
+                "description": { "type": "string", "minLength": 1 }
+              },
+              "required": ["description"]
+            }
+          },
+          "required": ["agent"]
+        }
+      ],
+      "unevaluatedProperties": false
+    },
+    "member": {
+      "description": "A fleet member: an inline `.agent`-shaped object, a { $ref } to an external .agent file, a { $ref } dir to an agent/-style directory, or a remote peer. For inline members, `instructions` is REQUIRED (no markdown body exists in a fleet file) and non-root members REQUIRE agent.description.",
+      "oneOf": [
+        { "$ref": "#/$defs/inlineMember" },
+        { "$ref": "#/$defs/ref" },
+        { "$ref": "#/$defs/refDir" },
+        { "$ref": "#/$defs/remoteAgent" }
+      ]
+    },
+    "inlineMember": {
+      "type": "object",
+      "description": "Inline `.agent`-shaped member. Adds channels/schedules (only meaningful on the root member) to the shared inline body, and requires instructions.",
+      "allOf": [
+        { "$ref": "#/$defs/inlineAgentBody" },
+        {
+          "type": "object",
+          "required": ["instructions"],
+          "properties": {
+            "instructions": { "$ref": "#/$defs/instructions" },
+            "channels": {
+              "type": "object",
+              "description": "Channels are only honored on the root member (root-scoped in eve).",
+              "propertyNames": { "$ref": "#/$defs/channelSlug" },
+              "additionalProperties": { "$ref": "#/$defs/channel" }
+            },
+            "schedules": {
+              "type": "object",
+              "description": "Schedules are root-only; a non-root member declaring schedules is a discovery error.",
+              "propertyNames": { "$ref": "#/$defs/scheduleSlug" },
+              "additionalProperties": { "$ref": "#/$defs/schedule" }
+            }
+          }
+        }
+      ],
+      "unevaluatedProperties": false
+    },
+    "edge": {
+      "description": "A delegation edge. Either a bare child member key, or { id, as } naming how B participates ('subagent' renders a LocalSubagentSourceRef under the parent; 'remote' renders a remote node).",
+      "oneOf": [
+        { "type": "string", "minLength": 1 },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["id"],
+          "properties": {
+            "id": { "type": "string", "minLength": 1 },
+            "as": { "enum": ["subagent", "remote"] }
+          }
+        }
+      ]
+    },
+    "defaultsBlock": {
+      "description": "Fleet-wide defaults merged UNDER each member's agent config (member-local wins). Same declarative shape as agentConfig minus its $ref form and minus per-member description.",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "model": {
+          "oneOf": [
+            { "type": "string", "minLength": 1 },
+            { "$ref": "#/$defs/ref" }
+          ]
+        },
+        "reasoning": {
+          "enum": ["provider-default", "none", "minimal", "low", "medium", "high", "xhigh"]
+        },
+        "modelContextWindowTokens": { "type": "integer", "exclusiveMinimum": 0 },
+        "modelOptions": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "providerOptions": {
+              "type": "object",
+              "additionalProperties": { "type": "object" }
+            }
+          }
+        },
+        "limits": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "maxSubagentDepth": { "type": "integer", "minimum": 0 },
+            "maxSubagents": { "type": "integer", "minimum": 0 },
+            "maxInputTokensPerSession": { "type": "integer", "exclusiveMinimum": 0 },
+            "maxOutputTokensPerSession": { "type": "integer", "exclusiveMinimum": 0 }
+          }
+        },
+        "compaction": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "thresholdPercent": { "type": "number", "minimum": 0, "maximum": 1 },
+            "modelContextWindowTokens": { "type": "integer", "exclusiveMinimum": 0 },
+            "model": {
+              "oneOf": [
+                { "type": "string", "minLength": 1 },
+                { "$ref": "#/$defs/ref" }
+              ]
+            }
+          }
+        },
+        "outputSchema": {
+          "oneOf": [
+            { "$ref": "#/$defs/jsonSchemaObject" },
+            { "$ref": "#/$defs/ref" }
+          ]
+        },
+        "experimental": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "workflow": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": { "world": { "type": "string", "minLength": 1 } }
+            }
+          }
+        },
+        "build": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "externalDependencies": {
+              "type": "array",
+              "items": { "type": "string", "minLength": 1 }
+            }
+          }
+        }
+      }
+    }
+  }
+}

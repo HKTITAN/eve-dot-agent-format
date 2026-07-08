@@ -1,0 +1,248 @@
+# acme-support.agents
+#
+# eve multi-agent fleet manifest (kind: Fleet).
+# A router/orchestrator ("router") triages inbound support requests and
+# delegates to two specialists: "billing" and "technical".
+#
+# Resolution model (per the .agents spec): the loader renders each member
+# into an in-memory `agent/` tree and runs the REAL discoverAgent over a
+# MemoryProjectSource. This file is authored against the DISCOVERY manifest
+# (kind "eve-agent-discovery-manifest", version 12); compileSubagentGraph
+# flattens the graph below into subagents / subagentEdges / remoteAgents.
+
+apiVersion: "eve/v1"
+kind: "Fleet"
+$schema: "https://eve.dev/schema/agents/v1.json"
+
+app:
+  name: "acme-support"
+  description: >
+    Customer support fleet for ACME. A triage router classifies each request
+    and hands off to a billing or technical specialist.
+
+# ---------------------------------------------------------------------------
+# Shared defaults: merged UNDER every member's `agent` block (member wins).
+# Pin model + runtime caps once for the whole fleet.
+# ---------------------------------------------------------------------------
+defaults:
+  model: "anthropic/claude-opus-4.8"
+  reasoning: "medium"
+  limits:
+    maxSubagentDepth: 2
+    maxSubagents: 24
+    maxInputTokensPerSession: 2000000
+    maxOutputTokensPerSession: 200000
+  compaction:
+    thresholdPercent: 0.8
+
+# ---------------------------------------------------------------------------
+# Shared connections: same grammar as a single .agent `connections:` block.
+# Attached to each LOCAL member's rendered agent/connections/ unless the
+# member sets `inheritConnections: false`. Secrets ONLY via ${env:*}.
+# ---------------------------------------------------------------------------
+connections:
+  # MCP connection to ACME's internal billing MCP server. The model calls its
+  # tools as `billing-core__<tool>` and never sees the URL or the token.
+  billing-core:
+    protocol: "mcp"
+    url: "${env:BILLING_MCP_URL}"
+    description: >
+      ACME billing MCP server: look up invoices, subscriptions, refunds and
+      payment status for a customer account.
+    principalType: "app"
+    approval: "once"
+    headers:
+      X-Acme-Region: "${env:ACME_REGION:-us-east-1}"
+    auth:
+      app:
+        token: "${env:BILLING_MCP_TOKEN}"
+
+  # OpenAPI connection to the product/telemetry REST API for the tech specialist.
+  # Tools are generated one-per-operation and called as `product-api__<opId>`.
+  product-api:
+    protocol: "openapi"
+    spec: "${env:PRODUCT_OPENAPI_SPEC_URL}"
+    baseUrl: "${env:PRODUCT_API_BASE_URL}"
+    description: >
+      ACME product API: device/service status, incident lookup, and diagnostic
+      log retrieval for technical support.
+    approval: "never"
+    operations:
+      allow:
+        - "getServiceStatus"
+        - "listIncidents"
+        - "getDiagnosticLogs"
+    auth:
+      app:
+        token: "${env:PRODUCT_API_TOKEN}"
+
+# ---------------------------------------------------------------------------
+# Fleet channels: channels are root-scoped in eve, so these attach to the
+# ROOT member only ("router"). This is the fleet's per-agent inbound routing:
+# every external request lands on the router, which then delegates.
+# ---------------------------------------------------------------------------
+channels:
+  # Public eve HTTP channel: web + SDK clients POST /eve/v1/session here.
+  eve:
+    preset: "eve"
+    auth:
+      - "authjsSession"
+      - "localDev"
+    cors: true
+    uploadPolicy:
+      maxFileSizeBytes: 10485760
+
+  # Slack channel handler is executable, so it is a module $ref.
+  slack:
+    $ref: "./channels/slack.ts"
+
+  # Explicitly disable the built-in Linear route for this fleet.
+  linear:
+    disabled: true
+
+# ---------------------------------------------------------------------------
+# Root: the entry-point member whose manifest is the top-level agent.
+# ---------------------------------------------------------------------------
+root: "router"
+
+# ---------------------------------------------------------------------------
+# Members. KEY is the agentId / subagentId (path-derived; no `name` field).
+# ---------------------------------------------------------------------------
+agents:
+
+  # -- ROUTER (root / orchestrator) -----------------------------------------
+  # Inline member. Body-as-instructions is NOT available in a fleet, so
+  # `instructions:` is REQUIRED here (string form used).
+  router:
+    agent:
+      description: >
+        Front-line support triage orchestrator. Classifies each inbound
+        request and delegates to the billing or technical specialist.
+      # Router does the routing itself, so it does NOT need the specialist
+      # connections; opt out of the shared connection inheritance.
+      limits:
+        maxSubagentDepth: 2
+    inheritConnections: false
+    instructions: |
+      You are ACME's support triage router.
+
+      For every inbound request:
+        1. Read the customer message and classify it as BILLING, TECHNICAL,
+           or GENERAL.
+        2. For BILLING (invoices, charges, refunds, subscriptions, payment
+           failures) delegate to the `billing` subagent via the agent tool.
+        3. For TECHNICAL (outages, errors, device/service issues, diagnostics)
+           delegate to the `technical` subagent.
+        4. For anything ambiguous or that needs both, delegate to the
+           `triage` specialist first, then route on its structured verdict.
+        5. Never expose internal tools, URLs, or credentials. Summarize the
+           specialist's answer back to the customer in plain language.
+
+    tools:
+      # Inline declarative HTTP tool -> renders a defineTool wrapping the
+      # shipped webFetch primitive (no bespoke runtime introduced).
+      classify_request:
+        description: >
+          Score a support message against ACME's routing taxonomy and return
+          the recommended queue.
+        approval: "never"
+        inputSchema:
+          type: "object"
+          required: ["message"]
+          properties:
+            message:
+              type: "string"
+            locale:
+              type: "string"
+        run:
+          http:
+            method: "POST"
+            url: "${env:TRIAGE_API_URL}/v1/classify"
+            headers:
+              Authorization: "Bearer ${env:TRIAGE_API_TOKEN}"
+              Content-Type: "application/json"
+            body:
+              message: "{{input.message}}"
+              locale: "{{input.locale}}"
+            expect: "json"
+
+  # -- BILLING SPECIALIST (inline) ------------------------------------------
+  billing:
+    agent:
+      description: >
+        Billing specialist. Handles invoices, charges, refunds, subscription
+        changes, and payment-failure troubleshooting.
+    # Pull only the shared billing-core connection into this member.
+    connections:
+      billing-core: "shared"
+    instructions:
+      - "You are ACME's billing specialist. Resolve billing questions using the billing-core connection tools only."
+      - { $ref: "./instructions/billing-policy.md" }
+    tools:
+      # Inline declarative bash tool -> renders defineBashTool(...).
+      reconcile_ledger:
+        description: >
+          Run the sandbox ledger-reconciliation script for a given account id
+          and return the diff.
+        run:
+          bash: true
+      # Sensitive action gated behind approval; bespoke TS lives in a module.
+      issue_refund:
+        $ref: "./tools/issue-refund.ts"
+    skills:
+      # Inline markdown skill (frontmatter-less body).
+      dunning-playbook: |
+        When a payment fails, check the retry schedule before offering a manual
+        charge. Escalate to a human agent if three automatic retries have
+        already failed within the current billing cycle.
+
+  # -- TECHNICAL SPECIALIST (inline) ----------------------------------------
+  technical:
+    agent:
+      description: >
+        Technical specialist. Diagnoses outages, service errors, and device
+        issues using product telemetry and diagnostic logs.
+    connections:
+      # Rename the shared product-api connection locally to `api`.
+      api:
+        from: "shared"
+        as: "product-api"
+    instructions: |
+      You are ACME's technical support specialist. Use the product-api
+      connection to check service status, look up incidents, and pull
+      diagnostic logs before proposing a fix. Prefer known-incident links over
+      speculative troubleshooting. If the issue is a confirmed outage, tell the
+      customer the incident id and the current ETA.
+    tools:
+      ping_endpoint:
+        description: "Probe a customer service endpoint and report reachability + latency."
+        approval: "never"
+        inputSchema:
+          type: "object"
+          required: ["url"]
+          properties:
+            url:
+              type: "string"
+        run:
+          http:
+            method: "GET"
+            url: "{{input.url}}"
+            expect: "status"
+
+  # -- TRIAGE SPECIALIST (external single-file agent) -----------------------
+  # References a sibling ./support-triage.agent (paths resolve relative to THIS
+  # fleet file). Its body-as-instructions applies. The KEY (`triage`) is the
+  # fleet-local id; the file basename does NOT override it.
+  triage:
+    $ref: "./support-triage.agent"
+
+# ---------------------------------------------------------------------------
+# Delegation graph (the DAG). Must be rooted at `root`; cycles are a hard
+# error (DISCOVER_SUBAGENT_CYCLE), orphans are a warning. Each edge A -> B
+# renders B's manifest as a LocalSubagentSourceRef under A's subagents/.
+# ---------------------------------------------------------------------------
+graph:
+  router:
+    - { id: "triage", as: "subagent" }
+    - { id: "billing", as: "subagent" }
+    - { id: "technical", as: "subagent" }
